@@ -1,8 +1,10 @@
 #!/usr/bin/env python
 from datetime import datetime, timezone, timedelta
+from time import time
 import unittest
+import jwt
 from app import create_app, db
-from app.models import User, Post
+from app.models import User, Post, Message
 from config import Config
 
 
@@ -100,6 +102,209 @@ class UserModelCase(unittest.TestCase):
         self.assertEqual(f2, [p2, p3])
         self.assertEqual(f3, [p3, p4])
         self.assertEqual(f4, [p4])
+
+    def test_posts_count(self):
+        u = User(username='john', email='john@example.com')
+        db.session.add(u)
+        db.session.commit()
+        self.assertEqual(u.posts_count(), 0)
+
+        now = datetime.now(timezone.utc)
+        db.session.add(Post(body='first', author=u, timestamp=now))
+        db.session.add(Post(body='second', author=u,
+                            timestamp=now + timedelta(seconds=1)))
+        db.session.commit()
+        self.assertEqual(u.posts_count(), 2)
+
+    def test_relationship_counts(self):
+        u1 = User(username='john', email='john@example.com')
+        u2 = User(username='susan', email='susan@example.com')
+        u3 = User(username='mary', email='mary@example.com')
+        db.session.add_all([u1, u2, u3])
+        db.session.commit()
+
+        # everyone starts with no followers and nobody followed
+        self.assertEqual(u1.following_count(), 0)
+        self.assertEqual(u1.followers_count(), 0)
+
+        u1.follow(u2)
+        u1.follow(u3)
+        u2.follow(u1)
+        db.session.commit()
+
+        self.assertEqual(u1.following_count(), 2)
+        self.assertEqual(u1.followers_count(), 1)
+        self.assertEqual(u2.following_count(), 1)
+        self.assertEqual(u2.followers_count(), 1)
+        self.assertEqual(u3.following_count(), 0)
+        self.assertEqual(u3.followers_count(), 1)
+
+    def test_reset_password_token(self):
+        u = User(username='john', email='john@example.com')
+        db.session.add(u)
+        db.session.commit()
+        token = u.get_reset_password_token()
+
+        # the token encodes the user's id and resolves back to the user
+        decoded = jwt.decode(token, self.app.config['SECRET_KEY'],
+                             algorithms=['HS256'])
+        self.assertEqual(decoded['reset_password'], u.id)
+        self.assertEqual(User.verify_reset_password_token(token), u)
+
+    def test_reset_password_token_invalid(self):
+        u = User(username='john', email='john@example.com')
+        db.session.add(u)
+        db.session.commit()
+
+        # a malformed token returns None instead of raising
+        self.assertIsNone(User.verify_reset_password_token('not-a-token'))
+
+        # a token tampered with after creation no longer verifies
+        token = u.get_reset_password_token()
+        self.assertIsNone(
+            User.verify_reset_password_token(token + 'tampered'))
+
+    def test_reset_password_token_expired(self):
+        u = User(username='john', email='john@example.com')
+        db.session.add(u)
+        db.session.commit()
+        # negative expiry means the token is already expired
+        token = u.get_reset_password_token(expires_in=-1)
+        self.assertIsNone(User.verify_reset_password_token(token))
+
+    def test_reset_password_token_unknown_user(self):
+        # a well-formed token whose user id does not exist resolves to None
+        token = jwt.encode(
+            {'reset_password': 999, 'exp': time() + 600},
+            self.app.config['SECRET_KEY'], algorithm='HS256')
+        self.assertIsNone(User.verify_reset_password_token(token))
+
+    def test_get_token(self):
+        u = User(username='john', email='john@example.com')
+        db.session.add(u)
+        db.session.commit()
+        token = u.get_token()
+        db.session.commit()
+        self.assertIsNotNone(token)
+        self.assertEqual(len(token), 32)
+        self.assertIsNotNone(u.token_expiration)
+
+        # an unexpired token is reused rather than regenerated
+        self.assertEqual(u.get_token(), token)
+
+    def test_get_token_regenerated_when_expiring(self):
+        u = User(username='john', email='john@example.com')
+        db.session.add(u)
+        db.session.commit()
+        # an almost-expired token is replaced with a fresh one
+        old_token = u.get_token(expires_in=30)
+        db.session.commit()
+        new_token = u.get_token()
+        db.session.commit()
+        self.assertNotEqual(old_token, new_token)
+        self.assertEqual(u.token, new_token)
+
+    def test_check_token(self):
+        u = User(username='john', email='john@example.com')
+        db.session.add(u)
+        db.session.commit()
+        token = u.get_token()
+        db.session.commit()
+        self.assertEqual(User.check_token(token), u)
+
+    def test_check_token_invalid(self):
+        u = User(username='john', email='john@example.com')
+        db.session.add(u)
+        db.session.commit()
+        u.get_token()
+        db.session.commit()
+        # an unknown token resolves to no user
+        self.assertIsNone(User.check_token('nonexistent-token'))
+
+    def test_revoke_token(self):
+        u = User(username='john', email='john@example.com')
+        db.session.add(u)
+        db.session.commit()
+        token = u.get_token()
+        db.session.commit()
+        self.assertEqual(User.check_token(token), u)
+
+        u.revoke_token()
+        db.session.commit()
+        # once revoked the token is expired and no longer valid
+        self.assertIsNone(User.check_token(token))
+
+    def test_to_dict(self):
+        u = User(username='john', email='john@example.com',
+                 about_me='hello')
+        db.session.add(u)
+        db.session.commit()
+        with self.app.test_request_context():
+            data = u.to_dict()
+            data_with_email = u.to_dict(include_email=True)
+
+        self.assertEqual(data['id'], u.id)
+        self.assertEqual(data['username'], 'john')
+        self.assertEqual(data['about_me'], 'hello')
+        self.assertEqual(data['post_count'], 0)
+        self.assertEqual(data['follower_count'], 0)
+        self.assertEqual(data['following_count'], 0)
+        self.assertIn('last_seen', data)
+        self.assertIn('self', data['_links'])
+        self.assertIn('avatar', data['_links'])
+        # email is private and excluded unless explicitly requested
+        self.assertNotIn('email', data)
+        self.assertEqual(data_with_email['email'], 'john@example.com')
+
+    def test_from_dict(self):
+        u = User(username='john', email='john@example.com')
+        u.set_password('original')
+        data = {
+            'username': 'john2',
+            'email': 'john2@example.com',
+            'about_me': 'updated bio',
+            'password': 'ignored-on-update',
+        }
+        u.from_dict(data, new_user=False)
+        self.assertEqual(u.username, 'john2')
+        self.assertEqual(u.email, 'john2@example.com')
+        self.assertEqual(u.about_me, 'updated bio')
+        # password is only applied for new users, so the old one stands
+        self.assertTrue(u.check_password('original'))
+        self.assertFalse(u.check_password('ignored-on-update'))
+
+    def test_from_dict_new_user(self):
+        u = User()
+        data = {
+            'username': 'newbie',
+            'email': 'newbie@example.com',
+            'password': 'secret',
+        }
+        u.from_dict(data, new_user=True)
+        self.assertEqual(u.username, 'newbie')
+        self.assertEqual(u.email, 'newbie@example.com')
+        # a new user gets their password hashed and set
+        self.assertTrue(u.check_password('secret'))
+
+    def test_unread_message_count(self):
+        u1 = User(username='john', email='john@example.com')
+        u2 = User(username='susan', email='susan@example.com')
+        db.session.add_all([u1, u2])
+        db.session.commit()
+        self.assertEqual(u2.unread_message_count(), 0)
+
+        now = datetime.now(timezone.utc)
+        db.session.add(Message(author=u1, recipient=u2, body='hi',
+                               timestamp=now))
+        db.session.add(Message(author=u1, recipient=u2, body='there',
+                               timestamp=now + timedelta(seconds=1)))
+        db.session.commit()
+        self.assertEqual(u2.unread_message_count(), 2)
+
+        # marking messages as read clears the unread count
+        u2.last_message_read_time = now + timedelta(seconds=2)
+        db.session.commit()
+        self.assertEqual(u2.unread_message_count(), 0)
 
 
 if __name__ == '__main__':
